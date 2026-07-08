@@ -139,6 +139,23 @@ def main():
         cache_updated = False
         found_flights = []
 
+        # --- 1. PULIZIA VOLI PASSATI ---
+        vivi_in_cache = {}
+        for flight_id, price in cache.items():
+            try:
+                date_str = flight_id.split("_")[2]
+                if datetime.date.fromisoformat(date_str) >= today:
+                    vivi_in_cache[flight_id] = price
+                else:
+                    cache_updated = True # Rilevata roba vecchia da cancellare
+            except Exception:
+                pass
+        cache = vivi_in_cache
+        # ------------------------------
+
+        # Set per tracciare i voli visti in questo ciclo specifico
+        voli_rilevati_oggi = set()
+
         for origin in ORIGINS:
             print(f"Ricerca voli da {origin}...")
             try:
@@ -155,7 +172,6 @@ def main():
                 if price >= SOGLIA_PREZZO:
                     continue
 
-                # Estrazione dati destinazione (con fallback se il campo manca/cambia)
                 arrival_airport = outbound.get("arrivalAirport", {})
                 dest_code = arrival_airport.get("iataCode", "N/D")
                 dest_name = arrival_airport.get("name") or arrival_airport.get("city", {}).get("name") or dest_code
@@ -165,6 +181,8 @@ def main():
                 dep_date = datetime.date.fromisoformat(departure_date_str)
 
                 flight_id = f"{origin}_{dest_code}_{departure_date_str}"
+                voli_rilevati_oggi.add(flight_id)
+
                 cached_price = cache.get(flight_id)
 
                 should_notify = False
@@ -175,6 +193,11 @@ def main():
                 elif price < cached_price:
                     should_notify = True
                     is_price_drop = True
+                elif price > cached_price:
+                    # --- 2. AGGIORNAMENTO PREZZO RIALZATO ---
+                    # Il prezzo è aumentato: aggiorna la cache in silenzio senza notificare
+                    cache[flight_id] = price
+                    cache_updated = True
 
                 if should_notify:
                     formatted_date = dep_date.strftime("%d/%m/%Y")
@@ -196,15 +219,15 @@ def main():
                     cache[flight_id] = price
                     cache_updated = True
 
-        # Ordina per prezzo crescente (dal più economico) prima di inviare il digest
+        # Ordina per prezzo crescente prima di inviare il digest
         found_flights.sort(key=lambda f: f["price"])
         send_telegram_digest(found_flights)
 
         if cache_updated:
             save_cache(cache)
-            print(f"Cache aggiornata salvata con successo. {len(found_flights)} voli notificati.")
+            print(f"Cache aggiornata e ripulita. {len(found_flights)} voli notificati.")
         else:
-            print("Nessun nuovo volo sotto la soglia o variazione di prezzo rilevata.")
+            print("Nessuna variazione rilevata nella cache.")
 
     except Exception as e:
         error_message = f"⚠️ <b>ERRORE CRITICO DI RUNTIME:</b>\n<code>{str(e)}</code>"
