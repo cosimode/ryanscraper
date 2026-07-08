@@ -179,7 +179,7 @@ def main():
                 if should_notify:
                     formatted_date = dep_date.strftime("%d/%m/%Y")
                     time_str = departure_time_str.split("T")[1][:5]
-                    deep_link = f"https://www.ryanair.com/it/it/trip/v2/flights?homeAirport={origin}&toAirport={dest_code}&outboundDate={departure_date_str}&isReturn=false&tpAdults=1"
+                    deep_link = f"https://www.ryanair.com/it/it/booking/home/{origin}/{dest_code}/{departure_date_str}/1/0/0/0"
 
                     found_flights.append({
                         "origin": origin,
