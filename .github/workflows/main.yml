@@ -35,7 +35,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          if [ -f requirements.txt ]; then pip install -r requirements.txt; else pip install requests; fi
 
       - name: Run Scraper
         env:
@@ -51,11 +51,20 @@ jobs:
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
 
-          # Verifica se il file flight_cache.json è stato creato o modificato
-          if [ -f flight_cache.json ] && ! git diff --exit-code flight_cache.json > /dev/null; then
+          # Esegue il pull preventivo per evitare conflitti se un altro run ha aggiornato il repository
+          git pull origin main --rebase
+
+          # Forza l'aggiunta del file indipendentemente dallo stato precedente
+          if [ -f flight_cache.json ]; then
             git add flight_cache.json
-            git commit -m "chore: update flight cache [skip ci]"
-            git push origin main
+          
+            # Verifica se ci sono modifiche effettive nell'area di staging rispetto all'ultimo commit
+            if ! git diff --cached --quiet; then
+              git commit -m "chore: update flight cache [skip ci]"
+              git push origin main
+            else
+              echo "Nessuna modifica rilevata nella cache. Salto il commit."
+            fi
           else
-            echo "Nessuna modifica rilevata nella cache. Salto il commit."
+            echo "File flight_cache.json non trovato."
           fi
