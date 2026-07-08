@@ -70,6 +70,7 @@ def fetch_fares(origin: str, date_from: str, date_to: str) -> list:
 
     # Costruiamo l'URL completo del target, che passiamo come parametro a ScraperAPI
     full_target_url = f"{target_url}?{urlencode(target_params)}"
+    print(f"[DEBUG] URL target chiamato: {full_target_url}")
 
     scraperapi_params = {
         "api_key": SCRAPERAPI_KEY,
