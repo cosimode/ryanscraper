@@ -56,7 +56,7 @@ def fetch_fares(origin: str, date_from: str, date_to: str) -> list:
     if not SCRAPERAPI_KEY:
         raise RuntimeError("SCRAPERAPI_KEY non configurata nelle variabili d'ambiente/secrets.")
 
-    target_url = "https://services-api.ryanair.com/farfinder/3/oneWayFares"
+    target_url = "https://services-api.ryanair.com/farfnd/3/oneWayFares"
     target_params = {
         "market": "it-it",
         "departureAirportIataCode": origin,
@@ -74,7 +74,6 @@ def fetch_fares(origin: str, date_from: str, date_to: str) -> list:
     scraperapi_params = {
         "api_key": SCRAPERAPI_KEY,
         "url": full_target_url,
-        "premium": "true",  # Usa proxy residenziali/premium, più efficaci contro Cloudflare
     }
 
     response = requests.get(
@@ -83,7 +82,7 @@ def fetch_fares(origin: str, date_from: str, date_to: str) -> list:
         timeout=60  # ScraperAPI può impiegare più tempo del solito, essendoci un hop in mezzo
     )
     response.raise_for_status()
-    return response.json().get("outboundFares", [])
+    return response.json().get("fares", [])
 
 def main():
     try:
@@ -105,18 +104,19 @@ def main():
                 continue
 
             for item in fares:
-                flight_info = item.get("flight", {})
-                price = float(flight_info.get("price", {}).get("value", float('inf')))
+                outbound = item.get("outbound", {})
+                price_info = outbound.get("price", {})
+                price = float(price_info.get("value", float('inf')))
 
                 if price >= SOGLIA_PREZZO:
                     continue
 
                 # Estrazione dati destinazione (con fallback se il campo manca/cambia)
-                arrival_airport = item.get("arrivalAirport", {})
+                arrival_airport = outbound.get("arrivalAirport", {})
                 dest_code = arrival_airport.get("iataCode", "N/D")
                 dest_name = arrival_airport.get("name") or arrival_airport.get("city", {}).get("name") or dest_code
 
-                departure_time_str = flight_info.get("departureDate")
+                departure_time_str = outbound.get("departureDate")
                 departure_date_str = departure_time_str.split("T")[0]
                 dep_date = datetime.date.fromisoformat(departure_date_str)
 
