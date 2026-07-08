@@ -33,6 +33,39 @@ def send_telegram_message(text: str):
     except Exception as e:
         print(f"Errore invio Telegram: {e}", file=sys.stderr)
 
+def send_telegram_digest(entries: list):
+    """Invia i voli trovati come digest unico, ordinato per prezzo,
+    spezzando in più messaggi se supera il limite di 4096 caratteri di Telegram."""
+    if not entries:
+        return
+
+    TELEGRAM_LIMIT = 4000  # margine di sicurezza sotto il limite reale di 4096
+
+    header = f"✈️ <b>OFFERTE TROVATE ({len(entries)})</b>\nTratte da Brindisi/Bari, ordinate per prezzo\n\n"
+
+    blocks = []
+    current_block = header
+    for entry in entries:
+        tag = "🚨" if entry["is_price_drop"] else "🆕"
+        old_price_str = f" (era {entry['cached_price']}€)" if entry["is_price_drop"] else ""
+
+        line = (
+            f"{tag} <b>{entry['origin']} → {entry['dest_name']} ({entry['dest_code']})</b>\n"
+            f"📅 {entry['formatted_date']} ore {entry['time_str']} — <b>{entry['price']}€</b>{old_price_str}\n"
+            f"👉 <a href='{entry['deep_link']}'>Vedi su Ryanair</a>\n\n"
+        )
+
+        if len(current_block) + len(line) > TELEGRAM_LIMIT:
+            blocks.append(current_block)
+            current_block = line
+        else:
+            current_block += line
+
+    blocks.append(current_block)
+
+    for block in blocks:
+        send_telegram_message(block)
+
 def load_cache() -> dict:
     if os.path.exists(CACHE_FILE):
         try:
@@ -70,7 +103,6 @@ def fetch_fares(origin: str, date_from: str, date_to: str) -> list:
 
     # Costruiamo l'URL completo del target, che passiamo come parametro a ScraperAPI
     full_target_url = f"{target_url}?{urlencode(target_params)}"
-    print(f"[DEBUG] URL target chiamato: {full_target_url}")
 
     scraperapi_params = {
         "api_key": SCRAPERAPI_KEY,
@@ -95,6 +127,7 @@ def main():
 
         cache = load_cache()
         cache_updated = False
+        found_flights = []
 
         for origin in ORIGINS:
             print(f"Ricerca voli da {origin}...")
@@ -138,24 +171,28 @@ def main():
                     time_str = departure_time_str.split("T")[1][:5]
                     deep_link = f"https://www.ryanair.com/it/it/trip/v2/flights?homeAirport={origin}&toAirport={dest_code}&outboundDate={departure_date_str}&isReturn=false&tpAdults=1"
 
-                    status_tag = "🚨 <b>RIBASSO PREZZO!</b>" if is_price_drop else "✈️ <b>NUOVA OFFERTA TROVATA!</b>"
-                    old_price_str = f" (Precedente: {cached_price}€)" if is_price_drop else ""
+                    found_flights.append({
+                        "origin": origin,
+                        "dest_code": dest_code,
+                        "dest_name": dest_name,
+                        "price": price,
+                        "formatted_date": formatted_date,
+                        "time_str": time_str,
+                        "deep_link": deep_link,
+                        "is_price_drop": is_price_drop,
+                        "cached_price": cached_price,
+                    })
 
-                    message = (
-                        f"{status_tag}\n\n"
-                        f"<b>Tratta:</b> {origin} → {dest_name} ({dest_code})\n"
-                        f"<b>Data Partenza:</b> {formatted_date} ore {time_str}\n"
-                        f"<b>Prezzo Tariffa Base:</b> {price}€{old_price_str}\n\n"
-                        f"👉 <a href='{deep_link}'>Visualizza voli su Ryanair</a>"
-                    )
-
-                    send_telegram_message(message)
                     cache[flight_id] = price
                     cache_updated = True
 
+        # Ordina per prezzo crescente (dal più economico) prima di inviare il digest
+        found_flights.sort(key=lambda f: f["price"])
+        send_telegram_digest(found_flights)
+
         if cache_updated:
             save_cache(cache)
-            print("Cache aggiornata salvata con successo.")
+            print(f"Cache aggiornata salvata con successo. {len(found_flights)} voli notificati.")
         else:
             print("Nessun nuovo volo sotto la soglia o variazione di prezzo rilevata.")
 
