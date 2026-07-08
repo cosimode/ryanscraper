@@ -1,51 +1,50 @@
-name: Ryanair Price Monitor
+name: Ryanair Price Scraper
 
 on:
   schedule:
-    - cron: '0 */6 * * *'  # Esecuzione automatica ogni 6 ore
-  workflow_dispatch:      # Permette l'avvio manuale dall'interfaccia GitHub
-
-permissions:
-  contents: write         # Fornisce i permessi di scrittura per salvare la cache sul repository
+    # Esegue lo script ogni 6 ore (00:00, 06:00, 12:00, 18:00 UTC)
+    - cron: '0 */6 * * *'
+  workflow_dispatch: # Permette di avviare lo scraping manualmente dall'interfaccia GitHub
 
 jobs:
-  run-scraper:
+  scrape:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout Repository
+      - name: Checkout repository
         uses: actions/checkout@v4
         with:
           persist-credentials: true
 
-      - name: Setup Python
+      - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.10'
           cache: 'pip'
 
-      - name: Install Dependencies
+      - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+          pip install -r requirements.txt
 
-      - name: Run Scraper Script
+      - name: Run Scraper
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          SOGLIA_PREZZO: '30.0'
+          SOGLIA_PREZZO: ${{ secrets.SOGLIA_PREZZO }}
+          SCRAPERAPI_KEY: ${{ secrets.SCRAPERAPI_KEY }}
         run: python bot.py
 
-      - name: Commit and Push Flight Cache Changes
+      - name: Commit and Push Cache Changes
         run: |
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
           
-          # Verifica se il file di cache ha subito modifiche
-          if git status --porcelain | grep -q "flight_cache.json"; then
+          # Verifica se il file flight_cache.json è stato creato o modificato
+          if [ -f flight_cache.json ] && ! git diff --exit-code flight_cache.json > /dev/null; then
             git add flight_cache.json
-            git commit -m "chore: update flight_cache.json [skip ci]"
+            git commit -m "chore: update flight cache [skip ci]"
             git push origin main
           else
-            echo "Nessuna variazione rilevata nella cache. Salto il commit."
+            echo "Nessuna modifica rilevata nella cache. Salto il commit."
           fi
