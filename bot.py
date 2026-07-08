@@ -13,7 +13,16 @@ _soglia_raw = os.environ.get("SOGLIA_PREZZO", "").strip()
 SOGLIA_PREZZO = float(_soglia_raw) if _soglia_raw else 30.0
 SCRAPERAPI_KEY = os.environ.get("SCRAPERAPI_KEY")
 
-ORIGINS = ["BDS", "BRI"]  # Brindisi, Bari
+TUTTE_LE_ORIGINI = {"BDS": "Brindisi", "BRI": "Bari"}  # codice IATA -> nome città
+
+_filtro_raw = os.environ.get("FILTRO_ORIGINE", "tutte").strip().lower()
+if _filtro_raw == "brindisi":
+    ORIGINS = ["BDS"]
+elif _filtro_raw == "bari":
+    ORIGINS = ["BRI"]
+else:
+    ORIGINS = ["BDS", "BRI"]
+
 CACHE_FILE = "flight_cache.json"
 
 def send_telegram_message(text: str):
@@ -41,7 +50,8 @@ def send_telegram_digest(entries: list):
 
     TELEGRAM_LIMIT = 4000  # margine di sicurezza sotto il limite reale di 4096
 
-    header = f"✈️ <b>OFFERTE TROVATE ({len(entries)})</b>\nTratte da Brindisi/Bari, ordinate per prezzo\n\n"
+    origini_nomi = " e ".join(TUTTE_LE_ORIGINI[o] for o in ORIGINS)
+    header = f"✈️ <b>OFFERTE TROVATE ({len(entries)})</b>\nTratte da {origini_nomi}, ordinate per prezzo\n\n"
 
     blocks = []
     current_block = header
