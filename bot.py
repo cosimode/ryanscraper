@@ -228,8 +228,11 @@ def main():
             print(f"  {len(outbound_fares)} andate trovate sotto budget, controllo ritorno per i {len(candidati)} più economici...")
 
             for cand in candidati:
+                print(f"    Candidato: {origin} → {cand['dest_code']} ({cand['dest_name']}) il {cand['date_str']} — andata {cand['price']}€")
+
                 budget_residuo = BUDGET_TOTALE - cand["price"]
                 if budget_residuo <= 0:
+                    print(f"      -> Scartato: andata da sola già >= budget totale ({BUDGET_TOTALE}€)")
                     continue
 
                 dep_date = datetime.date.fromisoformat(cand["date_str"])
@@ -242,17 +245,21 @@ def main():
                         destination=origin, price_cap=budget_residuo
                     )
                 except Exception as e:
-                    print(f"  Errore nel recupero ritorno {cand['dest_code']}->{origin}: {e}", file=sys.stderr)
+                    print(f"      -> Errore nel recupero ritorno {cand['dest_code']}->{origin}: {e}", file=sys.stderr)
                     continue
 
                 if not return_fares:
+                    print(f"      -> Nessun ritorno trovato tra {ritorno_da} e {ritorno_a} sotto {budget_residuo:.2f}€ residui")
                     continue
 
                 ritorni_parsati = [parse_outbound_item(item) for item in return_fares]
                 ritorno_migliore = min(ritorni_parsati, key=lambda r: r["price"])
 
                 total_price = round(cand["price"] + ritorno_migliore["price"], 2)
+                print(f"      -> Miglior ritorno: {ritorno_migliore['date_str']} a {ritorno_migliore['price']}€ | Totale: {total_price}€")
+
                 if total_price > BUDGET_TOTALE:
+                    print(f"      -> Scartato: totale {total_price}€ supera il budget di {BUDGET_TOTALE}€")
                     continue
 
                 flight_id = f"{origin}_{cand['dest_code']}_{cand['date_str']}_{ritorno_migliore['date_str']}"
