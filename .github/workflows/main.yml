@@ -2,8 +2,7 @@ name: Ryanair Price Scraper
 
 on:
   schedule:
-    # Esegue lo script ogni 8 ore (00:00, 08:00, 16:00 UTC)
-    - cron: '0 */8 * * *'
+    - cron: '0 8 */2 * *' # Esegue alle 08:00 UTC ogni due giorni
   workflow_dispatch: # Permette di avviare lo scraping manualmente dall'interfaccia GitHub
     inputs:
       filtro_origine:
