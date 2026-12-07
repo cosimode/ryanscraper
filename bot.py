@@ -233,22 +233,32 @@ def select_new(flights: list, cache: dict) -> list:
 
 
 # ---------------------------------------------------------------- telegram
+TELEGRAM_OK = True  # diventa False se un invio fallisce: in quel caso non aggiorniamo la cache
+
+
 def send_telegram_message(text: str):
+    global TELEGRAM_OK
     if not TOKEN or not CHAT_ID:
         print("Telegram non configurato: stampo il messaggio.\n" + text)
         return
     try:
         r = requests.post(f"https://api.telegram.org/bot{TOKEN}/sendMessage", timeout=10, json={
             "chat_id": CHAT_ID, "text": text, "parse_mode": "HTML", "disable_web_page_preview": True})
-        if r.status_code == 400 and "too long" in r.text and "\n" in text:
-            # Per sicurezza: se Telegram lo trova troppo lungo, lo divido a meta' sulle righe
-            righe = text.split("\n")
-            send_telegram_message("\n".join(righe[:len(righe) // 2]))
-            send_telegram_message("\n".join(righe[len(righe) // 2:]))
-            return
-        r.raise_for_status()
     except requests.RequestException as e:
         print(f"Errore invio Telegram: {e}", file=sys.stderr)
+        TELEGRAM_OK = False
+        return
+    if r.ok:
+        return
+    descr = r.text[:300]
+    if r.status_code == 400 and ("too long" in descr or "entities" in descr) and text.count("\n") > 1:
+        # Messaggio troppo lungo o con troppi link: lo divido a meta' sulle righe e riprovo
+        righe = text.split("\n")
+        send_telegram_message("\n".join(righe[:len(righe) // 2]))
+        send_telegram_message("\n".join(righe[len(righe) // 2:]))
+        return
+    print(f"Errore invio Telegram {r.status_code}: {descr}", file=sys.stderr)
+    TELEGRAM_OK = False
 
 
 def visible_len(text: str) -> int:
@@ -256,11 +266,16 @@ def visible_len(text: str) -> int:
     return len(html.unescape(re.sub(r"<[^>]+>", "", text)))
 
 
+def entities(text: str) -> int:
+    """Quanti elementi formattati (grassetti, corsivi, link) contiene il testo."""
+    return len(re.findall(r"<(?:b|i|a)[ >]", text))
+
+
 def send_in_blocks(header: str, lines: list):
-    """Telegram accetta al massimo 4096 caratteri per messaggio: spezza se serve."""
+    """Spezza in piu' messaggi se si superano i caratteri o i link che Telegram accetta per messaggio."""
     block = header
     for line in lines:
-        if visible_len(block) + visible_len(line) > 3900:
+        if visible_len(block) + visible_len(line) > 3900 or entities(block) + entities(line) > 80:
             send_telegram_message(block)
             block = ""
         block += line
@@ -293,7 +308,8 @@ def booking_link(origin: str, dest: str, date_out: str, date_in: str = None) -> 
     link = (f"https://www.ryanair.com/it/it/trip/flights/select?adults=1&teens=0&children=0&infants=0"
             f"&dateOut={date_out}&isConnectedFlight=false&discount=0&promoCode="
             f"&originIata={origin}&destinationIata={dest}")
-    return link + (f"&dateIn={date_in}&isReturn=true" if date_in else "&isReturn=false")
+    link += f"&dateIn={date_in}&isReturn=true" if date_in else "&isReturn=false"
+    return html.escape(link, quote=True)  # nell'HTML di Telegram le & dei link vanno scritte &amp;
 
 
 def nome(dest_name: str) -> str:
@@ -356,6 +372,7 @@ def main():
     print(f"Ricerca da {', '.join(ORIGINS)} per {MESI_AVANTI} mesi, permanenza {GIORNI_RITORNO_MIN}-{GIORNI_RITORNO_MAX} giorni")
 
     cache = prune_cache(load_cache(), today)
+    cache_prima = dict(cache)
     all_trips, all_oneways = [], []
 
     for origin in ORIGINS:
@@ -367,7 +384,11 @@ def main():
     new_oneways = sorted(select_new(all_oneways, cache), key=lambda f: f["total"])
 
     notify(new_trips, new_oneways)
-    save_cache(cache)
+    if TELEGRAM_OK:
+        save_cache(cache)
+    else:
+        save_cache(cache_prima)  # invio fallito: non segno i voli come inviati, riproviamo alla prossima
+        print("Invio Telegram fallito: la cache non segna questi voli come inviati.", file=sys.stderr)
 
     chiamate = STATS["dirette"] + STATS["scraperapi"]
     print(f"Fatto: {len(all_trips)} a/r e {len(all_oneways)} solo andata nel budget, "
@@ -375,6 +396,8 @@ def main():
     print(f"Chiamate: {STATS['dirette']} dirette (gratis), {STATS['scraperapi']} via ScraperAPI, {STATS['fallite']} fallite.")
 
     # Se non e' andata a buon fine nessuna chiamata, qualcosa non va: meglio saperlo
+    if not TELEGRAM_OK:
+        sys.exit(1)  # l'esecuzione su GitHub diventa rossa: si vede subito che qualcosa non va
     if chiamate == 0 and STATS["fallite"] > 0:
         send_telegram_message(
             "⚠️ <b>RyanScraper non riesce a leggere i voli</b>\n"
