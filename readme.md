@@ -1,66 +1,63 @@
-# ✈️ RyanScraper - Telegram Flight Tracker
+# RyanScraper
 
-Un bot in Python progettato per automatizzare la ricerca di voli Ryanair a basso costo e inviare notifiche direttamente su Telegram. Ottimizzato per l'esecuzione serverless (es. GitHub Actions) e dotato di un sistema intelligente di caching e gestione del budget.
+Un bot che cerca da solo i voli Ryanair economici in partenza da **Bari** e **Brindisi** e manda le occasioni su **Telegram**. Gira gratis su GitHub Actions ogni due giorni e avvisa solo quando trova un volo nuovo o un volo il cui prezzo è sceso.
 
-## 🌟 Funzionalità Principali
+## Cosa cerca
 
-- **Ricerca Round-Trip Intelligente:** Trova combinazioni di andata e ritorno entro un range di giorni prestabilito.
-- **Budget Differenziato:** Applica automaticamente limiti di spesa diversi a seconda della destinazione (es. Max 50€ per i voli in Italia, Max 100€ per l'estero).
-- **Fallback "Solo Andata" (One-Way Alert):** Se non esiste un ritorno economico, il bot salva e notifica comunque i voli di andata per l'estero super-scontati (≤ 15€).
-- **Smart Caching:** Ricorda i voli già notificati salvandoli in `flight_cache.json` e avvisa nuovamente solo in caso di *price drop* (abbassamento del prezzo).
-- **Bypass Antibot:** Integrazione nativa con **ScraperAPI** per aggirare i blocchi IP di Cloudflare durante l'esecuzione su datacenter (come GitHub Actions).
-- **Ottimizzazione Chiamate API:** Raggruppa i voli per destinazione, minimizzando il consumo dei crediti mensili di ScraperAPI.
+- **Andata e ritorno** verso qualsiasi destinazione Ryanair, con una permanenza di 3-5 giorni, entro un budget di **50 €** per l'Italia e **100 €** per l'estero.
+- **Sola andata all'estero** sotto i **15 €**, per le destinazioni senza un ritorno nel budget.
+- Nei prossimi **3 mesi**, divisi in finestre di 30 giorni, così per ogni destinazione escono più date.
 
-## 🛠️ Prerequisiti
+## Come funziona
 
-Per far funzionare il progetto, hai bisogno di:
-1. **Python 3.8+**
-2. Le librerie Python indicate nel file `requirements.txt` (principalmente `requests`).
-3. Un bot Telegram (creato tramite [@BotFather](https://t.me/BotFather)) e il relativo Token.
-4. L'ID della chat Telegram dove vuoi ricevere le notifiche (recuperabile tramite [@getidsbot](https://t.me/getidsbot)).
-5. Una API Key gratuita di [ScraperAPI](https://www.scraperapi.com/).
+```
+GitHub Actions (ogni 2 giorni)
+   └─ bot.py
+        ├─ API fare finder di Ryanair ── roundTripFares (a/r più economico per ogni destinazione)
+        │                             └─ oneWayFares   (sole andate sotto soglia)
+        ├─ filtri: durata, budget Italia/estero
+        ├─ flight_cache.json ── notifica solo voli nuovi o calati di prezzo, scarta quelli passati
+        └─ Telegram ── messaggi divisi in blocchi sotto il limite di 4.096 caratteri
+```
 
-## ⚙️ Variabili d'Ambiente (Configurazione)
+Alcune scelte:
 
-Il comportamento dello script è gestito interamente tramite variabili d'ambiente (da impostare localmente o nei **Secrets** di GitHub):
+- **Una chiamata per destinazione non serve.** L'endpoint `roundTripFares` restituisce in una sola risposta il volo andata+ritorno più economico verso *ogni* destinazione, con il vincolo sulla durata. Per due aeroporti e tre mesi bastano 8 chiamate a esecuzione.
+- **Prima diretta, poi proxy.** Ogni richiesta prova prima a contattare Ryanair direttamente, gratis. Solo se viene bloccata passa da [ScraperAPI](https://www.scraperapi.com/), così i crediti si consumano solo quando servono. A fine esecuzione il log mostra quante chiamate sono andate in ciascun modo.
+- **Doppio controllo.** Durata e budget vengono verificati anche nel codice, perché l'API a volte restituisce combinazioni fuori dai parametri.
+- **Allarme.** Se tutte le richieste falliscono (Ryanair blocca e i crediti sono finiti), il bot lo segnala su Telegram invece di restare in silenzio.
+- **Cache nel repository.** `flight_cache.json` viene aggiornato e salvato da GitHub Actions a ogni esecuzione.
+
+## Configurazione
+
+Tutto si regola con variabili d'ambiente (in locale, oppure nei *Secrets* di GitHub):
 
 | Variabile | Obbligatoria | Descrizione | Default |
-| :--- | :---: | :--- | :--- |
-| `TELEGRAM_TOKEN` | ✅ | Il token del tuo bot Telegram. | - |
-| `TELEGRAM_CHAT_ID` | ✅ | L'ID numerico della chat Telegram. | - |
-| `SCRAPERAPI_KEY` | ✅ | La tua chiave ScraperAPI. | - |
-| `SOGLIA_PREZZO` | ❌ | Budget totale di fallback. (Superato dalla logica interna 50€/100€). | `70.0` |
-| `GIORNI_RITORNO_MIN` | ❌ | Numero minimo di giorni di permanenza. | `3` |
-| `GIORNI_RITORNO_MAX` | ❌ | Numero massimo di giorni di permanenza. | `5` |
-| `MAX_CANDIDATI_ANDATA` | ❌ | Numero di voli di andata da indagare per il ritorno. | `5` |
-| `FILTRO_ORIGINE` | ❌ | Filtra per aeroporto di partenza (`brindisi`, `bari` o `tutte`). | `tutte` |
+| --- | :---: | --- | --- |
+| `TELEGRAM_TOKEN` | sì | Token del bot Telegram (da [@BotFather](https://t.me/BotFather)) | |
+| `TELEGRAM_CHAT_ID` | sì | ID della chat che riceve i messaggi | |
+| `SCRAPERAPI_KEY` | no | Chiave ScraperAPI, usata solo se Ryanair blocca le chiamate dirette | |
+| `BUDGET_ITALIA` | no | Massimo per andata+ritorno in Italia | `50` |
+| `BUDGET_ESTERO` | no | Massimo per andata+ritorno all'estero | `100` |
+| `SOGLIA_ANDATA_ESTERO` | no | Massimo per la sola andata all'estero | `15` |
+| `GIORNI_RITORNO_MIN` / `GIORNI_RITORNO_MAX` | no | Durata del soggiorno in giorni | `3` / `5` |
+| `MESI_AVANTI` | no | Quante finestre di 30 giorni esplorare | `3` |
+| `FILTRO_ORIGINE` | no | `bari`, `brindisi` o `tutte` | `tutte` |
 
-## 🚀 Installazione ed Esecuzione Locale
+## Avvio in locale
 
-1. **Clona il repository:**
-   ```bash
-   git clone https://github.com/cosimode/ryanscraper.git
-   cd ryanscraper
-   ```
+```bash
+python -m venv .venv
+.venv\Scripts\activate          # su macOS/Linux: source .venv/bin/activate
+pip install -r requirements.txt
+python bot.py
+```
 
-2. **Crea un ambiente virtuale e installa le dipendenze:**
-   ```bash
-   python -m venv .venv
-   # Su Windows: .venv\Scripts\activate
-   # Su macOS/Linux: source .venv/bin/activate
-   pip install -r requirements.txt
-   ```
+Senza le variabili di Telegram il bot stampa i messaggi nel terminale invece di inviarli: comodo per le prove.
 
-3. **Imposta le credenziali ed esegui:**
-   Esporta le variabili d'ambiente necessarie (o inseriscile temporaneamente nel codice per il debug) e avvia lo script:
-   ```bash
-   python bot.py
-   ```
+## Su GitHub Actions
 
-## ☁️ Deploy su GitHub Actions
+1. In *Settings → Secrets and variables → Actions* aggiungi `TELEGRAM_TOKEN`, `TELEGRAM_CHAT_ID` e, se serve, `SCRAPERAPI_KEY`.
+2. Il workflow `.github/workflows/main.yml` parte ogni due giorni alle 8:00 UTC. Dalla scheda *Actions* si può lanciare anche a mano, scegliendo l'aeroporto.
 
-Il progetto è pensato per girare in modo totalmente automatizzato.
-
-1. Vai nella sezione **Settings > Secrets and variables > Actions** del tuo repository GitHub.
-2. Aggiungi `TELEGRAM_TOKEN`, `TELEGRAM_CHAT_ID` e `SCRAPERAPI_KEY` come *Repository secrets*.
-3. Il workflow (definito in `.github/workflows/main.yml`) si occuperà di eseguire lo script con la frequenza impostata (si consiglia un'esecuzione a giorni alterni tramite cron per non esaurire i crediti gratuiti).
+Progetto di [Cosimo De Pasquale](https://github.com/cosimode).

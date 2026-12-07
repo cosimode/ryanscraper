@@ -1,18 +1,44 @@
+"""
+RyanScraper: cerca voli Ryanair economici da Bari e Brindisi e li manda su Telegram.
+
+Come funziona, in breve:
+1. Per ogni aeroporto di partenza chiede a Ryanair il volo andata+ritorno piu' economico
+   verso OGNI destinazione, con una permanenza tra GIORNI_RITORNO_MIN e GIORNI_RITORNO_MAX
+   giorni (endpoint roundTripFares). Lo fa per finestre di un mese, cosi' trova piu' date.
+2. Cerca anche le sole andate verso l'estero sotto SOGLIA_ANDATA_ESTERO euro.
+3. Confronta con la cache: notifica solo i voli nuovi o quelli il cui prezzo e' sceso.
+
+Ogni chiamata prova prima a contattare Ryanair direttamente (gratis) e usa ScraperAPI
+solo se Ryanair la blocca: cosi' i crediti si consumano solo quando servono davvero.
+"""
 import os
 import sys
 import json
 import datetime
-from urllib.parse import urlencode
 import requests
 
-# Configurazione parametri globali da variabili d'ambiente
+# ---------------------------------------------------------------- configurazione
 TOKEN = os.environ.get("TELEGRAM_TOKEN")
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
+SCRAPERAPI_KEY = os.environ.get("SCRAPERAPI_KEY")
 
-# Budget
-BUDGET_ITALIA = 50.0
-BUDGET_ESTERO = 100.0
-SOGLIA_ANDATA_ESTERO = 15.0  # Nuova soglia per notificare solo andata estero
+
+def env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    return int(raw) if raw else default
+
+
+def env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    return float(raw) if raw else default
+
+
+BUDGET_ITALIA = env_float("BUDGET_ITALIA", 50.0)          # andata+ritorno in Italia
+BUDGET_ESTERO = env_float("BUDGET_ESTERO", 100.0)         # andata+ritorno all'estero
+SOGLIA_ANDATA_ESTERO = env_float("SOGLIA_ANDATA_ESTERO", 15.0)  # sola andata all'estero
+GIORNI_RITORNO_MIN = env_int("GIORNI_RITORNO_MIN", 3)
+GIORNI_RITORNO_MAX = env_int("GIORNI_RITORNO_MAX", 5)
+MESI_AVANTI = env_int("MESI_AVANTI", 3)                   # quante finestre di 30 giorni esplorare
 
 AEROPORTI_ITALIANI = {
     "AHO", "AOI", "BDS", "BGY", "BLQ", "BRI", "CAG", "CIA", "CRV",
@@ -21,414 +47,301 @@ AEROPORTI_ITALIANI = {
     "TSF", "VCE", "VRN"
 }
 
-_giorni_min_raw = os.environ.get("GIORNI_RITORNO_MIN", "").strip()
-GIORNI_RITORNO_MIN = int(_giorni_min_raw) if _giorni_min_raw else 3
-
-_giorni_max_raw = os.environ.get("GIORNI_RITORNO_MAX", "").strip()
-GIORNI_RITORNO_MAX = int(_giorni_max_raw) if _giorni_max_raw else 5
-
-_max_candidati_raw = os.environ.get("MAX_CANDIDATI_ANDATA", "").strip()
-MAX_CANDIDATI_ANDATA = int(_max_candidati_raw) if _max_candidati_raw else 5
-
-SCRAPERAPI_KEY = os.environ.get("SCRAPERAPI_KEY")
-
 TUTTE_LE_ORIGINI = {"BDS": "Brindisi", "BRI": "Bari"}
-
-_filtro_raw = os.environ.get("FILTRO_ORIGINE", "tutte").strip().lower()
-if _filtro_raw == "brindisi":
-    ORIGINS = ["BDS"]
-elif _filtro_raw == "bari":
-    ORIGINS = ["BRI"]
-else:
-    ORIGINS = ["BDS", "BRI"]
+_filtro = os.environ.get("FILTRO_ORIGINE", "tutte").strip().lower()
+ORIGINS = {"brindisi": ["BDS"], "bari": ["BRI"]}.get(_filtro, ["BDS", "BRI"])
 
 CACHE_FILE = "flight_cache.json"
+API_BASE = "https://services-api.ryanair.com/farfnd"
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36",
+    "Accept": "application/json",
+    "Accept-Language": "it-IT,it;q=0.9",
+}
+
+# Contatori per capire quanto consuma ogni esecuzione
+STATS = {"dirette": 0, "scraperapi": 0, "fallite": 0}
 
 
-def send_telegram_message(text: str):
-    if not TOKEN or not CHAT_ID:
-        print("Errore: Credenziali Telegram non configurate.")
-        return
-    url = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
-    payload = {
-        "chat_id": CHAT_ID,
-        "text": text,
-        "parse_mode": "HTML",
-        "disable_web_page_preview": True
-    }
-    try:
-        response = requests.post(url, json=payload, timeout=10)
-        response.raise_for_status()
-    except Exception as e:
-        print(f"Errore invio Telegram: {e}", file=sys.stderr)
+# ---------------------------------------------------------------- rete
+def get_json(path: str, params: dict):
+    """Chiama l'API Ryanair: prima diretta, poi tramite ScraperAPI. Prova v4 e, se non esiste, v3."""
+    for version in ("v4", "3"):
+        url = f"{API_BASE}/{version}/{path}"
 
-
-def send_telegram_digest(entries: list):
-    if not entries:
-        return
-
-    TELEGRAM_LIMIT = 4000
-    origini_nomi = " e ".join(TUTTE_LE_ORIGINI[o] for o in ORIGINS)
-    header = (
-        f"✈️ <b>ANDATA+RITORNO TROVATI ({len(entries)})</b>\n"
-        f"Da {origini_nomi}, ritorno {GIORNI_RITORNO_MIN}-{GIORNI_RITORNO_MAX} giorni dopo\n"
-        f"<i>Budget: ≤ {BUDGET_ITALIA}€ (Italia) | ≤ {BUDGET_ESTERO}€ (Estero)</i>\n\n"
-    )
-
-    blocks = []
-    current_block = header
-    for entry in entries:
-        tag = "🚨" if entry["is_price_drop"] else "🆕"
-        old_price_str = f" (era {entry['cached_total']}€)" if entry["is_price_drop"] else ""
-        tipo_volo = "🇮🇹" if entry["is_italia"] else "🌍"
-
-        line = (
-            f"{tag} {tipo_volo} <b>{entry['origin']} → {entry['dest_name']} ({entry['dest_code']})</b>\n"
-            f"🛫 Andata: {entry['outbound_date_fmt']} ore {entry['outbound_time']} — {entry['outbound_price']}€\n"
-            f"🛬 Ritorno: {entry['inbound_date_fmt']} ore {entry['inbound_time']} — {entry['inbound_price']}€\n"
-            f"💰 <b>Totale: {entry['total_price']}€</b>{old_price_str}\n"
-            f"👉 <a href='{entry['deep_link']}'>Vedi su Ryanair</a>\n\n"
-        )
-
-        if len(current_block) + len(line) > TELEGRAM_LIMIT:
-            blocks.append(current_block)
-            current_block = line
-        else:
-            current_block += line
-
-    blocks.append(current_block)
-    for block in blocks:
-        send_telegram_message(block)
-
-
-def send_telegram_oneway_digest(entries: list):
-    """Invia il digest per i voli esteri di sola andata a basso costo."""
-    if not entries:
-        return
-
-    TELEGRAM_LIMIT = 4000
-    header = (
-        f"🔥 <b>OCCASIONI SOLO ANDATA ESTERO (≤ {SOGLIA_ANDATA_ESTERO}€)</b>\n"
-        f"Trovati {len(entries)} voli super economici senza un ritorno compatibile col budget.\n\n"
-    )
-
-    blocks = []
-    current_block = header
-    for entry in entries:
-        tag = "🚨" if entry["is_price_drop"] else "🔥"
-        old_price_str = f" (era {entry['cached_price']}€)" if entry["is_price_drop"] else ""
-
-        line = (
-            f"{tag} 🌍 <b>{entry['origin']} → {entry['dest_name']} ({entry['dest_code']})</b>\n"
-            f"🛫 Andata: {entry['date_fmt']} ore {entry['time_str']}\n"
-            f"💰 <b>Prezzo: {entry['price']}€</b>{old_price_str}\n"
-            f"👉 <a href='{entry['deep_link']}'>Vedi su Ryanair</a>\n\n"
-        )
-
-        if len(current_block) + len(line) > TELEGRAM_LIMIT:
-            blocks.append(current_block)
-            current_block = line
-        else:
-            current_block += line
-
-    blocks.append(current_block)
-    for block in blocks:
-        send_telegram_message(block)
-
-
-def load_cache() -> dict:
-    if os.path.exists(CACHE_FILE):
+        # 1) Tentativo diretto: non consuma crediti
         try:
-            with open(CACHE_FILE, 'r', encoding='utf-8') as f:
-                return json.load(f)
-        except json.JSONDecodeError:
-            return {}
-    return {}
+            r = requests.get(url, params=params, headers=HEADERS, timeout=20)
+            if r.status_code == 404:
+                continue  # questa versione dell'API non esiste: prova la successiva
+            if r.ok and r.headers.get("content-type", "").startswith("application/json"):
+                STATS["dirette"] += 1
+                return r.json()
+            if r.status_code == 400:
+                # Richiesta sbagliata: passare dal proxy non aiuterebbe e sprecherebbe crediti
+                print(f"  Ryanair rifiuta i parametri di {path}: {r.text[:200]}", file=sys.stderr)
+                break
+            print(f"  diretta bloccata ({r.status_code}) su {path}, provo ScraperAPI")
+        except requests.RequestException as e:
+            print(f"  diretta fallita su {path}: {e}")
+
+        # 2) Ripiego: ScraperAPI (1 credito per richiesta)
+        if not SCRAPERAPI_KEY:
+            break
+        try:
+            full_url = requests.Request("GET", url, params=params).prepare().url
+            r = requests.get("https://api.scraperapi.com/",
+                             params={"api_key": SCRAPERAPI_KEY, "url": full_url}, timeout=70)
+            if r.status_code == 404:
+                continue
+            r.raise_for_status()
+            STATS["scraperapi"] += 1
+            return r.json()
+        except (requests.RequestException, ValueError) as e:
+            print(f"  ScraperAPI fallita su {path}: {e}", file=sys.stderr)
+            break
+
+    STATS["fallite"] += 1
+    return None
+
+
+# ---------------------------------------------------------------- lettura dei voli
+def parse_leg(leg: dict) -> dict:
+    """Estrae da una tratta (andata o ritorno) i dati che ci servono."""
+    airport_from = leg.get("departureAirport", {})
+    airport_to = leg.get("arrivalAirport", {})
+    when = leg.get("departureDate", "")
+    return {
+        "price": float(leg.get("price", {}).get("value", float("inf"))),
+        "from_code": airport_from.get("iataCode", "N/D"),
+        "dest_code": airport_to.get("iataCode", "N/D"),
+        "dest_name": airport_to.get("name") or airport_to.get("city", {}).get("name") or airport_to.get("iataCode", "N/D"),
+        "date": when[:10],
+        "time": when[11:16],
+    }
+
+
+def windows(today: datetime.date):
+    """Finestre di 30 giorni a partire da domani: piu' finestre = piu' date trovate per destinazione."""
+    start = today + datetime.timedelta(days=1)
+    for i in range(MESI_AVANTI):
+        a = start + datetime.timedelta(days=30 * i)
+        yield a, a + datetime.timedelta(days=29)
+
+
+def search_roundtrips(origin: str, today: datetime.date) -> list:
+    """Andata+ritorno piu' economico per ogni destinazione, finestra per finestra."""
+    trips = {}
+    for w_from, w_to in windows(today):
+        data = get_json("roundTripFares", {
+            "departureAirportIataCode": origin,
+            "outboundDepartureDateFrom": w_from.isoformat(),
+            "outboundDepartureDateTo": w_to.isoformat(),
+            "inboundDepartureDateFrom": (w_from + datetime.timedelta(days=GIORNI_RITORNO_MIN)).isoformat(),
+            "inboundDepartureDateTo": (w_to + datetime.timedelta(days=GIORNI_RITORNO_MAX)).isoformat(),
+            "durationFrom": GIORNI_RITORNO_MIN,
+            "durationTo": GIORNI_RITORNO_MAX,
+            "priceValueTo": int(BUDGET_ESTERO) + 1,
+            "market": "it-it", "language": "it", "currency": "EUR",
+            "adultPaxCount": 1,  # niente limit/offset: questo endpoint li rifiuta ("Invalid limit")
+        })
+        fares = (data or {}).get("fares", [])
+        tenuti = 0
+        for fare in fares:
+            out, back = parse_leg(fare.get("outbound", {})), parse_leg(fare.get("inbound", {}))
+            if not out["date"] or not back["date"]:
+                continue
+            giorni = (datetime.date.fromisoformat(back["date"]) - datetime.date.fromisoformat(out["date"])).days
+            if not GIORNI_RITORNO_MIN <= giorni <= GIORNI_RITORNO_MAX:
+                continue  # l'API a volte ignora la durata: la ricontrolliamo noi
+            total = round(out["price"] + back["price"], 2)
+            is_italia = out["dest_code"] in AEROPORTI_ITALIANI
+            if total > (BUDGET_ITALIA if is_italia else BUDGET_ESTERO):
+                continue
+            key = f"{origin}_{out['dest_code']}_{out['date']}_{back['date']}"
+            trips[key] = {"key": key, "origin": origin, "out": out, "back": back,
+                          "total": total, "is_italia": is_italia}
+            tenuti += 1
+        print(f"  {origin} {w_from:%d/%m}-{w_to:%d/%m}: {len(fares)} destinazioni, {tenuti} sotto budget")
+    return list(trips.values())
+
+
+def search_oneway_abroad(origin: str, today: datetime.date, skip_dest: set) -> list:
+    """Sole andate all'estero sotto soglia, per le destinazioni senza un a/r gia' trovato."""
+    w_from = today + datetime.timedelta(days=1)
+    w_to = today + datetime.timedelta(days=30 * MESI_AVANTI)
+    data = get_json("oneWayFares", {
+        "departureAirportIataCode": origin,
+        "outboundDepartureDateFrom": w_from.isoformat(),
+        "outboundDepartureDateTo": w_to.isoformat(),
+        "priceValueTo": int(SOGLIA_ANDATA_ESTERO) + 1,
+        "market": "it-it", "language": "it", "currency": "EUR",
+        "limit": 100, "offset": 0,
+    })
+    found = []
+    for fare in (data or {}).get("fares", []):
+        out = parse_leg(fare.get("outbound", {}))
+        if out["dest_code"] in AEROPORTI_ITALIANI or out["dest_code"] in skip_dest:
+            continue
+        if out["price"] <= SOGLIA_ANDATA_ESTERO:
+            found.append({"key": f"ONEWAY_{origin}_{out['dest_code']}_{out['date']}",
+                          "origin": origin, "out": out, "total": out["price"]})
+    print(f"  {origin} solo andata estero: {len(found)} sotto {SOGLIA_ANDATA_ESTERO:g}€")
+    return found
+
+
+# ---------------------------------------------------------------- cache
+def load_cache() -> dict:
+    try:
+        with open(CACHE_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
 
 
 def save_cache(cache: dict):
+    with open(CACHE_FILE, "w", encoding="utf-8") as f:
+        json.dump(dict(sorted(cache.items())), f, indent=4, ensure_ascii=False)
+
+
+def prune_cache(cache: dict, today: datetime.date) -> dict:
+    """Toglie i voli gia' partiti."""
+    alive = {}
+    for key, price in cache.items():
+        parts = key.split("_")
+        date_str = parts[3] if parts[0] == "ONEWAY" else parts[2]
+        try:
+            if datetime.date.fromisoformat(date_str) >= today:
+                alive[key] = price
+        except ValueError:
+            pass
+    return alive
+
+
+def select_new(flights: list, cache: dict) -> list:
+    """Tiene solo i voli nuovi o scesi di prezzo e aggiorna la cache."""
+    out = []
+    for f in flights:
+        old = cache.get(f["key"])
+        if old is None or f["total"] < old:
+            f["old"] = old
+            out.append(f)
+        cache[f["key"]] = f["total"]
+    return out
+
+
+# ---------------------------------------------------------------- telegram
+def send_telegram_message(text: str):
+    if not TOKEN or not CHAT_ID:
+        print("Telegram non configurato: stampo il messaggio.\n" + text)
+        return
     try:
-        with open(CACHE_FILE, 'w', encoding='utf-8') as f:
-            json.dump(cache, f, indent=4, ensure_ascii=False)
-    except IOError as e:
-        print(f"Errore scrittura cache: {e}", file=sys.stderr)
+        r = requests.post(f"https://api.telegram.org/bot{TOKEN}/sendMessage", timeout=10, json={
+            "chat_id": CHAT_ID, "text": text, "parse_mode": "HTML", "disable_web_page_preview": True})
+        r.raise_for_status()
+    except requests.RequestException as e:
+        print(f"Errore invio Telegram: {e}", file=sys.stderr)
 
 
-def fetch_fares(origin: str, date_from: str, date_to: str, destination: str = None, price_cap: float = 100.0) -> list:
-    if not SCRAPERAPI_KEY:
-        raise RuntimeError("SCRAPERAPI_KEY non configurata nelle variabili d'ambiente/secrets.")
-
-    if price_cap <= 0:
-        return []
-
-    target_url = "https://services-api.ryanair.com/farfnd/3/oneWayFares"
-    target_params = {
-        "market": "it-it",
-        "departureAirportIataCode": origin,
-        "language": "it",
-        "limit": 100,
-        "offset": 0,
-        "outboundDepartureDateFrom": date_from,
-        "outboundDepartureDateTo": date_to,
-        "priceValueTo": int(price_cap) + 1
-    }
-    if destination:
-        target_params["arrivalAirportIataCode"] = destination
-
-    full_target_url = f"{target_url}?{urlencode(target_params)}"
-
-    scraperapi_params = {
-        "api_key": SCRAPERAPI_KEY,
-        "url": full_target_url,
-    }
-
-    response = requests.get(
-        "https://api.scraperapi.com/",
-        params=scraperapi_params,
-        timeout=60
-    )
-    response.raise_for_status()
-    return response.json().get("fares", [])
+def send_in_blocks(header: str, lines: list):
+    """Telegram accetta al massimo 4096 caratteri per messaggio: spezza se serve."""
+    block = header
+    for line in lines:
+        if len(block) + len(line) > 4000:
+            send_telegram_message(block)
+            block = ""
+        block += line
+    if block:
+        send_telegram_message(block)
 
 
-def parse_outbound_item(item: dict) -> dict:
-    outbound = item.get("outbound", {})
-    price_info = outbound.get("price", {})
-    price = float(price_info.get("value", float('inf')))
-
-    arrival_airport = outbound.get("arrivalAirport", {})
-    dest_code = arrival_airport.get("iataCode", "N/D")
-    dest_name = arrival_airport.get("name") or arrival_airport.get("city", {}).get("name") or dest_code
-
-    departure_time_str = outbound.get("departureDate")
-    departure_date_str = departure_time_str.split("T")[0]
-    departure_time_only = departure_time_str.split("T")[1][:5]
-
-    return {
-        "price": price,
-        "dest_code": dest_code,
-        "dest_name": dest_name,
-        "date_str": departure_date_str,
-        "time_str": departure_time_only,
-    }
+def fmt_date(d: str) -> str:
+    return datetime.date.fromisoformat(d).strftime("%d/%m")
 
 
+def booking_link(origin: str, dest: str, date_out: str, date_in: str = None) -> str:
+    link = (f"https://www.ryanair.com/it/it/trip/flights/select?adults=1&teens=0&children=0&infants=0"
+            f"&dateOut={date_out}&isConnectedFlight=false&discount=0&promoCode="
+            f"&originIata={origin}&destinationIata={dest}")
+    return link + (f"&dateIn={date_in}&isReturn=true" if date_in else "&isReturn=false")
+
+
+def notify_roundtrips(trips: list):
+    if not trips:
+        return
+    origini = " e ".join(TUTTE_LE_ORIGINI[o] for o in ORIGINS)
+    header = (f"✈️ <b>{len(trips)} VOLI ANDATA E RITORNO</b>\n"
+              f"Da {origini}, {GIORNI_RITORNO_MIN}-{GIORNI_RITORNO_MAX} giorni di permanenza\n"
+              f"<i>Budget: fino a {BUDGET_ITALIA:g}€ in Italia, {BUDGET_ESTERO:g}€ all'estero</i>\n\n")
+    lines = []
+    for t in trips:
+        o, b = t["out"], t["back"]
+        tag = "🚨 calato" if t["old"] is not None else "🆕"
+        was = f" (era {t['old']}€)" if t["old"] is not None else ""
+        lines.append(
+            f"{tag} {'🇮🇹' if t['is_italia'] else '🌍'} <b>{t['origin']} → {o['dest_name']} ({o['dest_code']})</b>\n"
+            f"🛫 {fmt_date(o['date'])} ore {o['time']} — {o['price']:g}€\n"
+            f"🛬 {fmt_date(b['date'])} ore {b['time']} — {b['price']:g}€\n"
+            f"💰 <b>Totale {t['total']:g}€</b>{was}\n"
+            f"👉 <a href='{booking_link(t['origin'], o['dest_code'], o['date'], b['date'])}'>Prenota su Ryanair</a>\n\n")
+    send_in_blocks(header, lines)
+
+
+def notify_oneways(flights: list):
+    if not flights:
+        return
+    header = (f"🔥 <b>SOLO ANDATA ALL'ESTERO SOTTO {SOGLIA_ANDATA_ESTERO:g}€</b>\n"
+              f"{len(flights)} voli senza un ritorno nel budget\n\n")
+    lines = []
+    for f in flights:
+        o = f["out"]
+        was = f" (era {f['old']}€)" if f["old"] is not None else ""
+        lines.append(
+            f"{'🚨' if f['old'] is not None else '🔥'} 🌍 <b>{f['origin']} → {o['dest_name']} ({o['dest_code']})</b>\n"
+            f"🛫 {fmt_date(o['date'])} ore {o['time']}\n"
+            f"💰 <b>{o['price']:g}€</b>{was}\n"
+            f"👉 <a href='{booking_link(f['origin'], o['dest_code'], o['date'])}'>Prenota su Ryanair</a>\n\n")
+    send_in_blocks(header, lines)
+
+
+# ---------------------------------------------------------------- main
 def main():
-    try:
-        today = datetime.date.today()
-        date_from = (today + datetime.timedelta(days=1)).strftime("%Y-%m-%d")
-        date_to = (today + datetime.timedelta(days=90)).strftime("%Y-%m-%d")
+    today = datetime.date.today()
+    print(f"Ricerca da {', '.join(ORIGINS)} per {MESI_AVANTI} mesi, permanenza {GIORNI_RITORNO_MIN}-{GIORNI_RITORNO_MAX} giorni")
 
-        print(f"Esecuzione scraping Ryanair da {date_from} a {date_to}")
-        print(
-            f"Ritorno tra {GIORNI_RITORNO_MIN}-{GIORNI_RITORNO_MAX} giorni | Max candidati andata: {MAX_CANDIDATI_ANDATA}")
+    cache = prune_cache(load_cache(), today)
+    all_trips, all_oneways = [], []
 
-        cache = load_cache()
-        cache_updated = False
+    for origin in ORIGINS:
+        trips = search_roundtrips(origin, today)
+        all_trips += trips
+        all_oneways += search_oneway_abroad(origin, today, {t["out"]["dest_code"] for t in trips})
 
-        found_flights = []
-        found_oneway_flights = []
+    new_trips = sorted(select_new(all_trips, cache), key=lambda t: t["total"])
+    new_oneways = sorted(select_new(all_oneways, cache), key=lambda f: f["total"])
 
-        # --- PULIZIA CACHE AGGIORNATA ---
-        vivi_in_cache = {}
-        for flight_id, total_price in cache.items():
-            try:
-                parti = flight_id.split("_")
-                # Se è un ONEWAY_orig_dest_data
-                if parti[0] == "ONEWAY":
-                    data_andata_str = parti[3]
-                # Se è un roundtrip orig_dest_dataAndata_dataRitorno
-                else:
-                    data_andata_str = parti[2]
+    notify_roundtrips(new_trips)
+    notify_oneways(new_oneways)
+    save_cache(cache)
 
-                if datetime.date.fromisoformat(data_andata_str) >= today:
-                    vivi_in_cache[flight_id] = total_price
-                else:
-                    cache_updated = True
-            except Exception:
-                pass
-        cache = vivi_in_cache
+    chiamate = STATS["dirette"] + STATS["scraperapi"]
+    print(f"Fatto: {len(all_trips)} a/r e {len(all_oneways)} solo andata nel budget, "
+          f"{len(new_trips) + len(new_oneways)} notificati.")
+    print(f"Chiamate: {STATS['dirette']} dirette (gratis), {STATS['scraperapi']} via ScraperAPI, {STATS['fallite']} fallite.")
 
-        for origin in ORIGINS:
-            print(f"Ricerca voli di andata da {origin}...")
-            try:
-                outbound_fares = fetch_fares(origin, date_from, date_to, price_cap=BUDGET_ESTERO)
-            except Exception as e:
-                print(f"Errore nel recupero voli di andata da {origin}: {e}", file=sys.stderr)
-                continue
-
-            candidati = [parse_outbound_item(item) for item in outbound_fares]
-
-            candidati_validi = []
-            for c in candidati:
-                is_ita = c["dest_code"] in AEROPORTI_ITALIANI
-                budget_applicabile = BUDGET_ITALIA if is_ita else BUDGET_ESTERO
-                if c["price"] < budget_applicabile:
-                    candidati_validi.append(c)
-
-            candidati_validi.sort(key=lambda c: c["price"])
-            candidati = candidati_validi[:MAX_CANDIDATI_ANDATA]
-
-            print(f"  Trovate andate sotto budget, controllo ritorni per {len(candidati)} candidati...")
-
-            destinazioni_uniche = list(set(cand["dest_code"] for cand in candidati))
-            mappa_ritorni = {}
-
-            for dest in destinazioni_uniche:
-                budget_destinazione = BUDGET_ITALIA if dest in AEROPORTI_ITALIANI else BUDGET_ESTERO
-                try:
-                    fares = fetch_fares(dest, date_from, date_to, destination=origin, price_cap=budget_destinazione)
-                    mappa_ritorni[dest] = [parse_outbound_item(item) for item in fares]
-                except Exception as e:
-                    print(f"  -> Errore fetch ritorni da {dest}: {e}", file=sys.stderr)
-                    mappa_ritorni[dest] = []
-
-            for cand in candidati:
-                print(
-                    f"    Candidato: {origin} → {cand['dest_code']} ({cand['dest_name']}) il {cand['date_str']} — andata {cand['price']}€")
-
-                is_italia = cand["dest_code"] in AEROPORTI_ITALIANI
-                budget_applicabile = BUDGET_ITALIA if is_italia else BUDGET_ESTERO
-                budget_residuo = budget_applicabile - cand["price"]
-
-                dep_date = datetime.date.fromisoformat(cand["date_str"])
-                ritorno_da = dep_date + datetime.timedelta(days=GIORNI_RITORNO_MIN)
-                ritorno_a = dep_date + datetime.timedelta(days=GIORNI_RITORNO_MAX)
-
-                ritorni_validi = []
-                if budget_residuo > 0:
-                    for r in mappa_ritorni.get(cand["dest_code"], []):
-                        r_date = datetime.date.fromisoformat(r["date_str"])
-                        if ritorno_da <= r_date <= ritorno_a and r["price"] <= budget_residuo:
-                            ritorni_validi.append(r)
-
-                # Verifica se troviamo un round-trip valido
-                valid_roundtrip = False
-                if ritorni_validi:
-                    ritorno_migliore = min(ritorni_validi, key=lambda r: r["price"])
-                    total_price = round(cand["price"] + ritorno_migliore["price"], 2)
-                    if total_price <= budget_applicabile:
-                        valid_roundtrip = True
-
-                if valid_roundtrip:
-                    print(
-                        f"      -> Miglior ritorno: {ritorno_migliore['date_str']} a {ritorno_migliore['price']}€ | Totale: {total_price}€")
-                    flight_id = f"{origin}_{cand['dest_code']}_{cand['date_str']}_{ritorno_migliore['date_str']}"
-                    cached_total = cache.get(flight_id)
-
-                    should_notify = False
-                    is_price_drop = False
-
-                    if cached_total is None:
-                        should_notify = True
-                    elif total_price < cached_total:
-                        should_notify = True
-                        is_price_drop = True
-                    elif total_price > cached_total:
-                        cache[flight_id] = total_price
-                        cache_updated = True
-
-                    if should_notify:
-                        outbound_date_fmt = dep_date.strftime("%d/%m/%Y")
-                        inbound_date = datetime.date.fromisoformat(ritorno_migliore["date_str"])
-                        inbound_date_fmt = inbound_date.strftime("%d/%m/%Y")
-
-                        deep_link = (
-                            f"https://www.ryanair.com/it/it/trip/flights/select?"
-                            f"adults=1&teens=0&children=0&infants=0"
-                            f"&dateOut={cand['date_str']}&dateIn={ritorno_migliore['date_str']}"
-                            f"&isConnectedFlight=false&discount=0&promoCode="
-                            f"&isReturn=true&originIata={origin}&destinationIata={cand['dest_code']}"
-                        )
-
-                        found_flights.append({
-                            "origin": origin,
-                            "dest_code": cand["dest_code"],
-                            "dest_name": cand["dest_name"],
-                            "outbound_date_fmt": outbound_date_fmt,
-                            "outbound_time": cand["time_str"],
-                            "outbound_price": cand["price"],
-                            "inbound_date_fmt": inbound_date_fmt,
-                            "inbound_time": ritorno_migliore["time_str"],
-                            "inbound_price": ritorno_migliore["price"],
-                            "total_price": total_price,
-                            "is_price_drop": is_price_drop,
-                            "cached_total": cached_total,
-                            "deep_link": deep_link,
-                            "is_italia": is_italia
-                        })
-
-                        cache[flight_id] = total_price
-                        cache_updated = True
-
-                else:
-                    # NIENTE ROUNDTRIP: Controlliamo l'eccezione per l'andata estero super-economica
-                    if not is_italia and cand["price"] <= SOGLIA_ANDATA_ESTERO:
-                        print(
-                            f"      -> Round-trip non trovato, ma andata estero a {cand['price']}€! Salvo come one-way.")
-                        flight_id_oneway = f"ONEWAY_{origin}_{cand['dest_code']}_{cand['date_str']}"
-                        cached_price = cache.get(flight_id_oneway)
-
-                        should_notify_oneway = False
-                        is_price_drop_oneway = False
-
-                        if cached_price is None:
-                            should_notify_oneway = True
-                        elif cand["price"] < cached_price:
-                            should_notify_oneway = True
-                            is_price_drop_oneway = True
-                        elif cand["price"] > cached_price:
-                            cache[flight_id_oneway] = cand["price"]
-                            cache_updated = True
-
-                        if should_notify_oneway:
-                            outbound_date_fmt = dep_date.strftime("%d/%m/%Y")
-                            # Link modificato per selezionare solo l'andata (isReturn=false)
-                            deep_link_oneway = (
-                                f"https://www.ryanair.com/it/it/trip/flights/select?"
-                                f"adults=1&teens=0&children=0&infants=0"
-                                f"&dateOut={cand['date_str']}"
-                                f"&isConnectedFlight=false&discount=0&promoCode="
-                                f"&isReturn=false&originIata={origin}&destinationIata={cand['dest_code']}"
-                            )
-
-                            found_oneway_flights.append({
-                                "origin": origin,
-                                "dest_code": cand["dest_code"],
-                                "dest_name": cand["dest_name"],
-                                "date_fmt": outbound_date_fmt,
-                                "time_str": cand["time_str"],
-                                "price": cand["price"],
-                                "is_price_drop": is_price_drop_oneway,
-                                "cached_price": cached_price,
-                                "deep_link": deep_link_oneway
-                            })
-
-                            cache[flight_id_oneway] = cand["price"]
-                            cache_updated = True
-                    else:
-                        print(
-                            f"      -> Scartato: Niente ritorno e andata ({cand['price']}€) non si qualifica per alert one-way.")
-
-        found_flights.sort(key=lambda f: f["total_price"])
-        found_oneway_flights.sort(key=lambda f: f["price"])
-
-        # Invio notifiche separate per mantenere pulito Telegram
-        send_telegram_digest(found_flights)
-        send_telegram_oneway_digest(found_oneway_flights)
-
-        if cache_updated:
-            save_cache(cache)
-            print(
-                f"Cache aggiornata e ripulita. {len(found_flights)} a/r e {len(found_oneway_flights)} one-way notificati.")
-        else:
-            print("Nessuna variazione rilevata nella cache.")
-
-    except Exception as e:
-        error_message = f"⚠️ <b>ERRORE CRITICO DI RUNTIME:</b>\n<code>{str(e)}</code>"
-        print(f"Errore critico: {e}", file=sys.stderr)
-        send_telegram_message(error_message)
+    # Se non e' andata a buon fine nessuna chiamata, qualcosa non va: meglio saperlo
+    if chiamate == 0 and STATS["fallite"] > 0:
+        send_telegram_message(
+            "⚠️ <b>RyanScraper non riesce a leggere i voli</b>\n"
+            f"Tutte le {STATS['fallite']} richieste sono fallite: Ryanair blocca le chiamate dirette "
+            "e ScraperAPI non risponde (crediti finiti?). Controlla il log su GitHub Actions.")
+        sys.exit(1)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as e:  # qualsiasi errore imprevisto arriva anche su Telegram
+        print(f"Errore critico: {e}", file=sys.stderr)
+        send_telegram_message(f"⚠️ <b>ERRORE CRITICO</b>\n<code>{e}</code>")
+        raise
