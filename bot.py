@@ -14,6 +14,8 @@ solo se Ryanair la blocca: cosi' i crediti si consumano solo quando servono davv
 import os
 import sys
 import json
+import html
+import re
 import datetime
 import requests
 
@@ -238,16 +240,27 @@ def send_telegram_message(text: str):
     try:
         r = requests.post(f"https://api.telegram.org/bot{TOKEN}/sendMessage", timeout=10, json={
             "chat_id": CHAT_ID, "text": text, "parse_mode": "HTML", "disable_web_page_preview": True})
+        if r.status_code == 400 and "too long" in r.text and "\n" in text:
+            # Per sicurezza: se Telegram lo trova troppo lungo, lo divido a meta' sulle righe
+            righe = text.split("\n")
+            send_telegram_message("\n".join(righe[:len(righe) // 2]))
+            send_telegram_message("\n".join(righe[len(righe) // 2:]))
+            return
         r.raise_for_status()
     except requests.RequestException as e:
         print(f"Errore invio Telegram: {e}", file=sys.stderr)
+
+
+def visible_len(text: str) -> int:
+    """Telegram conta il limite di 4096 caratteri sul testo visibile, senza tag e link."""
+    return len(html.unescape(re.sub(r"<[^>]+>", "", text)))
 
 
 def send_in_blocks(header: str, lines: list):
     """Telegram accetta al massimo 4096 caratteri per messaggio: spezza se serve."""
     block = header
     for line in lines:
-        if len(block) + len(line) > 4000:
+        if visible_len(block) + visible_len(line) > 3900:
             send_telegram_message(block)
             block = ""
         block += line
@@ -255,8 +268,25 @@ def send_in_blocks(header: str, lines: list):
         send_telegram_message(block)
 
 
-def fmt_date(d: str) -> str:
-    return datetime.date.fromisoformat(d).strftime("%d/%m")
+GIORNI = ["lun", "mar", "mer", "gio", "ven", "sab", "dom"]
+MESI = ["gen", "feb", "mar", "apr", "mag", "giu", "lug", "ago", "set", "ott", "nov", "dic"]
+
+
+def euro(x: float) -> str:
+    """34 -> '34 €', 35.95 -> '35,95 €'"""
+    return (f"{x:.0f}" if float(x).is_integer() else f"{x:.2f}".replace(".", ",")) + " €"
+
+
+def giorno(d: str, con_mese: bool = True) -> str:
+    """'2027-01-15' -> 'ven 15 gen'"""
+    dt = datetime.date.fromisoformat(d)
+    return f"{GIORNI[dt.weekday()]} {dt.day}" + (f" {MESI[dt.month - 1]}" if con_mese else "")
+
+
+def periodo(d1: str, d2: str) -> str:
+    """'ven 1 → mar 5 gen', oppure 'sab 31 gen → gio 5 feb' se cambia mese"""
+    stesso_mese = d1[:7] == d2[:7]
+    return f"{giorno(d1, not stesso_mese)} → {giorno(d2)}"
 
 
 def booking_link(origin: str, dest: str, date_out: str, date_in: str = None) -> str:
@@ -266,42 +296,58 @@ def booking_link(origin: str, dest: str, date_out: str, date_in: str = None) -> 
     return link + (f"&dateIn={date_in}&isReturn=true" if date_in else "&isReturn=false")
 
 
-def notify_roundtrips(trips: list):
-    if not trips:
-        return
-    origini = " e ".join(TUTTE_LE_ORIGINI[o] for o in ORIGINS)
-    header = (f"✈️ <b>{len(trips)} VOLI ANDATA E RITORNO</b>\n"
-              f"Da {origini}, {GIORNI_RITORNO_MIN}-{GIORNI_RITORNO_MAX} giorni di permanenza\n"
-              f"<i>Budget: fino a {BUDGET_ITALIA:g}€ in Italia, {BUDGET_ESTERO:g}€ all'estero</i>\n\n")
-    lines = []
+def nome(dest_name: str) -> str:
+    """'Roma (Fiumicino)' -> 'Roma Fiumicino', ripulito per l'HTML di Telegram"""
+    return html.escape(" ".join(dest_name.replace("(", " ").replace(")", " ").split()))
+
+
+def blocchi_destinazione(trips: list) -> list:
+    """Raggruppa per destinazione e partenza: un titolo e una riga per ogni volo, la data fa da link."""
+    gruppi = {}
     for t in trips:
-        o, b = t["out"], t["back"]
-        tag = "🚨 calato" if t["old"] is not None else "🆕"
-        was = f" (era {t['old']}€)" if t["old"] is not None else ""
-        lines.append(
-            f"{tag} {'🇮🇹' if t['is_italia'] else '🌍'} <b>{t['origin']} → {o['dest_name']} ({o['dest_code']})</b>\n"
-            f"🛫 {fmt_date(o['date'])} ore {o['time']} — {o['price']:g}€\n"
-            f"🛬 {fmt_date(b['date'])} ore {b['time']} — {b['price']:g}€\n"
-            f"💰 <b>Totale {t['total']:g}€</b>{was}\n"
-            f"👉 <a href='{booking_link(t['origin'], o['dest_code'], o['date'], b['date'])}'>Prenota su Ryanair</a>\n\n")
-    send_in_blocks(header, lines)
+        gruppi.setdefault((t["out"]["dest_code"], t["origin"]), []).append(t)
+    out = []
+    for (dest, origin), voli in sorted(gruppi.items(), key=lambda g: min(v["total"] for v in g[1])):
+        voli.sort(key=lambda v: v["total"])
+        righe = [f"<b>{nome(voli[0]['out']['dest_name'])}</b> {dest}, da {TUTTE_LE_ORIGINI[origin]}"]
+        for v in voli:
+            link = booking_link(origin, dest, v["out"]["date"], v["back"]["date"])
+            calato = f"  · <i>calato da {euro(v['old'])}</i>" if v["old"] is not None else ""
+            righe.append(f"   {euro(v['total'])}  <a href='{link}'>{periodo(v['out']['date'], v['back']['date'])}</a>{calato}")
+        out.append("\n".join(righe) + "\n")
+    return out
 
 
-def notify_oneways(flights: list):
-    if not flights:
+def notify(trips: list, oneways: list):
+    """Un solo messaggio con tutte le novita': prima l'Italia, poi l'estero, poi le sole andate."""
+    if not trips and not oneways:
         return
-    header = (f"🔥 <b>SOLO ANDATA ALL'ESTERO SOTTO {SOGLIA_ANDATA_ESTERO:g}€</b>\n"
-              f"{len(flights)} voli senza un ritorno nel budget\n\n")
-    lines = []
-    for f in flights:
-        o = f["out"]
-        was = f" (era {f['old']}€)" if f["old"] is not None else ""
-        lines.append(
-            f"{'🚨' if f['old'] is not None else '🔥'} 🌍 <b>{f['origin']} → {o['dest_name']} ({o['dest_code']})</b>\n"
-            f"🛫 {fmt_date(o['date'])} ore {o['time']}\n"
-            f"💰 <b>{o['price']:g}€</b>{was}\n"
-            f"👉 <a href='{booking_link(f['origin'], o['dest_code'], o['date'])}'>Prenota su Ryanair</a>\n\n")
-    send_in_blocks(header, lines)
+    tutti = trips + oneways
+    calati = sum(1 for f in tutti if f["old"] is not None)
+    nuovi = len(tutti) - calati
+    origini = " e ".join(TUTTE_LE_ORIGINI[o] for o in ORIGINS)
+    conteggio = ", ".join(x for x in (
+        f"{nuovi} {'nuovo' if nuovi == 1 else 'nuovi'}" if nuovi else "",
+        f"{calati} {'sceso' if calati == 1 else 'scesi'} di prezzo" if calati else "") if x)
+    header = (f"✈️ <b>{len(tutti)} {'volo' if len(tutti) == 1 else 'voli'} da {origini}</b>\n"
+              f"{conteggio} · andata e ritorno in "
+              f"{GIORNI_RITORNO_MIN}-{GIORNI_RITORNO_MAX} giorni, fino a {euro(BUDGET_ITALIA)} in Italia "
+              f"e {euro(BUDGET_ESTERO)} all'estero. Tocca le date per prenotare.\n\n")
+    parti = []
+    italia = [t for t in trips if t["is_italia"]]
+    estero = [t for t in trips if not t["is_italia"]]
+    if italia:
+        parti += ["<b>ITALIA</b>\n"] + blocchi_destinazione(italia) + ["\n"]
+    if estero:
+        parti += ["<b>ESTERO</b>\n"] + blocchi_destinazione(estero) + ["\n"]
+    if oneways:
+        parti.append(f"<b>SOLO ANDATA SOTTO {euro(SOGLIA_ANDATA_ESTERO)}</b>\n")
+        for f in sorted(oneways, key=lambda f: (f["total"], f["out"]["date"])):
+            o = f["out"]
+            calato = f"  · <i>calato da {euro(f['old'])}</i>" if f["old"] is not None else ""
+            parti.append(f"<b>{nome(o['dest_name'])}</b> {o['dest_code']}, da {TUTTE_LE_ORIGINI[f['origin']]}\n"
+                         f"   {euro(o['price'])}  <a href='{booking_link(f['origin'], o['dest_code'], o['date'])}'>{giorno(o['date'])}</a>{calato}\n")
+    send_in_blocks(header, parti)
 
 
 # ---------------------------------------------------------------- main
@@ -320,8 +366,7 @@ def main():
     new_trips = sorted(select_new(all_trips, cache), key=lambda t: t["total"])
     new_oneways = sorted(select_new(all_oneways, cache), key=lambda f: f["total"])
 
-    notify_roundtrips(new_trips)
-    notify_oneways(new_oneways)
+    notify(new_trips, new_oneways)
     save_cache(cache)
 
     chiamate = STATS["dirette"] + STATS["scraperapi"]
