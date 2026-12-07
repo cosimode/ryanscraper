@@ -251,7 +251,7 @@ def send_telegram_message(text: str):
     if r.ok:
         return
     descr = r.text[:300]
-    if r.status_code == 400 and ("too long" in descr or "entities" in descr) and text.count("\n") > 1:
+    if r.status_code == 400 and ("too long" in descr.lower() or "entities" in descr.lower()) and text.count("\n") > 1:
         # Messaggio troppo lungo o con troppi link: lo divido a meta' sulle righe e riprovo
         righe = text.split("\n")
         send_telegram_message("\n".join(righe[:len(righe) // 2]))
@@ -271,11 +271,17 @@ def entities(text: str) -> int:
     return len(re.findall(r"<(?:b|i|a)[ >]", text))
 
 
+def links_len(text: str) -> int:
+    """Lunghezza totale dei link: Telegram rifiuta i messaggi che la superano (ENTITIES_TOO_LONG)."""
+    return sum(len(html.unescape(u)) for u in re.findall(r"href='([^']*)'", text))
+
+
 def send_in_blocks(header: str, lines: list):
     """Spezza in piu' messaggi se si superano i caratteri o i link che Telegram accetta per messaggio."""
     block = header
     for line in lines:
-        if visible_len(block) + visible_len(line) > 3900 or entities(block) + entities(line) > 80:
+        if (visible_len(block) + visible_len(line) > 3900 or entities(block) + entities(line) > 80
+                or links_len(block) + links_len(line) > 2500):
             send_telegram_message(block)
             block = ""
         block += line
@@ -305,8 +311,8 @@ def periodo(d1: str, d2: str) -> str:
 
 
 def booking_link(origin: str, dest: str, date_out: str, date_in: str = None) -> str:
-    link = (f"https://www.ryanair.com/it/it/trip/flights/select?adults=1&teens=0&children=0&infants=0"
-            f"&dateOut={date_out}&isConnectedFlight=false&discount=0&promoCode="
+    # Versione corta (provata): Ryanair completa da solo gli altri parametri
+    link = (f"https://www.ryanair.com/it/it/trip/flights/select?adults=1&dateOut={date_out}"
             f"&originIata={origin}&destinationIata={dest}")
     link += f"&dateIn={date_in}&isReturn=true" if date_in else "&isReturn=false"
     return html.escape(link, quote=True)  # nell'HTML di Telegram le & dei link vanno scritte &amp;
